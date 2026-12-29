@@ -133,7 +133,7 @@ def exp(p):
 def avail(p): return 0 if p["inj"] in ("O", "IR", "SUS") else (0.6 if p["inj"] == "DTD" else 1)
 
 def sp_date(sp): return ANCHOR_DATE + timedelta(days=sp - ANCHOR_SP)
-def key(d): return d.strftime("%m-%d")
+def key(d): return d.isoformat()                 # siempre con año: el orden de texto es el orden real
 
 def league_extra(d, mu):
     """Datos de la liga que usa la pestana Trades: tamano del roster, rival de cada semana y reglas de intercambio.
@@ -320,7 +320,7 @@ def main():
     def teams_of(ev):
         cs = ev["competitions"][0]["competitors"]
         return {c["homeAway"]: ALIAS.get(c["team"]["abbreviation"], c["team"]["abbreviation"]) for c in cs}
-    day = now.date()
+    day = min(now.date(), sp_date(sp))             # tras medianoche ESPN sigue en el dia anterior: sin el, los juegos en vivo se pierden
     while day <= sp_date(n1):
         try:
             lst = []
