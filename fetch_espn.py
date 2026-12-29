@@ -2,7 +2,7 @@
 """Lee tu liga privada de ESPN Fantasy y escribe data.json (y avisa por ntfy).
 Solo usa la libreria estandar de Python. Las cookies vienen de variables de entorno
 (secrets de GitHub), nunca del codigo."""
-import json, os, sys, time, urllib.request, urllib.error
+import json, os, subprocess, sys, time, urllib.request, urllib.error
 from datetime import datetime, date, timedelta
 from zoneinfo import ZoneInfo
 
@@ -86,8 +86,28 @@ def stat_row(player, sid):
 def avg(player, sid):
     s = stat_row(player, sid)
     if not s: return None
-    v = s.get("appliedAverage")
-    return r1(v) if v is not None else None
+    v, gp = s.get("appliedAverage"), (s.get("stats") or {}).get("42")
+    if v is None or (gp is not None and gp <= 0) or (v == 0 and not gp): return None   # no jugo en ese periodo: "sin dato", no "0 puntos"
+    return r1(v)
+
+def find_key(x, k):
+    """primer valor no vacio de la clave k, este donde este"""
+    if isinstance(x, dict):
+        if x.get(k): return x[k]
+        for v in x.values():
+            r = find_key(v, k)
+            if r: return r
+    elif isinstance(x, list):
+        for v in x:
+            r = find_key(v, k)
+            if r: return r
+    return None
+
+def ret_date(entry):
+    """fecha de regreso que publica ESPN para un lesionado ('AAAA-MM-DD') o None. ESPN la manda como [2027, 1, 15]"""
+    v = find_key({k: x for k, x in entry.items() if k != "stats"}, "expectedReturnDate")
+    try: return date(*[int(i) for i in v[:3]]).isoformat() if v else None
+    except Exception: return None
 
 def pdata(player):
     s0 = stat_row(player, f"00{SEASON}")
@@ -124,13 +144,15 @@ def day_points(roster, per):
         if SLOT.get(en.get("lineupSlotId"), "BE") not in ("BE", "IR"): tot += v
     return out, round(tot)
 
-def exp(p):
-    tot = wsum = 0
-    for v, w in ((p["s"], .30), (p["l15"], .25), (p["l30"], .15), (p["l7"], .10), (p["pr"], .20)):
-        if v is not None: tot += v * w; wsum += w
-    return tot / wsum if wsum else 0
-
-def avail(p): return 0 if p["inj"] in ("O", "IR", "SUS") else (0.6 if p["inj"] == "DTD" else 1)
+def minas():
+    """agentes libres que convienen, segun motor.js (el mismo calculo que la app). Si algo falla no avisa: mejor callar que contradecir a la app"""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if not all(os.path.exists(os.path.join(here, f)) for f in ("motor.js", "avisos.js")): return [], "falta motor.js"
+    try:
+        r = subprocess.run(["node", os.path.join(here, "avisos.js"), "data.json", json.dumps(sorted(PROTECTED))], capture_output=True, text=True, timeout=90)
+        if r.returncode: return [], "motor: " + (r.stderr.strip().splitlines() or ["error"])[-1][:120]
+        return json.loads(r.stdout), "ok"
+    except Exception as e: return [], type(e).__name__
 
 def sp_date(sp): return ANCHOR_DATE + timedelta(days=sp - ANCHOR_SP)
 def key(d): return d.isoformat()                 # siempre con año: el orden de texto es el orden real
@@ -290,7 +312,7 @@ def main():
         r = []
         for en in t["roster"]["entries"]:
             p = pdata(en["playerPoolEntry"]["player"])
-            r.append([p["n"], p["t"], SLOT.get(en["lineupSlotId"], "BE"), p["inj"], p["pos"], p["s"], p["gp"], p["l7"], p["l15"], p["l30"], p["pr"], p["mn"], p["id"]])
+            r.append([p["n"], p["t"], SLOT.get(en["lineupSlotId"], "BE"), p["inj"], p["pos"], p["s"], p["gp"], p["l7"], p["l15"], p["l30"], p["pr"], p["mn"], p["id"], ret_date(en)])
         teams.append({"id": tid, "name": t.get("name") or (t.get("location", "") + " " + t.get("nickname", "")).strip(),
             "owner": OWNERS.get(tid, ""), "rec": f"{rec.get('wins', 0)}-{rec.get('losses', 0)}", "acq": int(acq),
             "pts": pts.get(tid, 0), "live": live.get(tid, 0), "by": by.get(tid, {}), "pd": pdt.get(tid, {}), "r": r})
@@ -305,7 +327,7 @@ def main():
         if p["gp"] < 1: continue
         own = round((en["player"].get("ownership") or {}).get("percentOwned", 0))
         ws = "W" if en.get("status") == "WAIVERS" else "F"
-        row = [p["n"], p["t"], p["inj"], p["pos"], p["s"], p["gp"], p["l7"], p["l15"], p["l30"], p["pr"], p["mn"], ws, own, p["id"]]
+        row = [p["n"], p["t"], p["inj"], p["pos"], p["s"], p["gp"], p["l7"], p["l15"], p["l30"], p["pr"], p["mn"], ws, own, p["id"], ret_date(en)]
         if p["gp"] < 4: extra.append(row); continue          # muestra muy chica: solo para el buscador
         fas.append((max(v for v in (p["l15"], p["l30"], p["s"]) if v is not None) if any(v is not None for v in (p["l15"], p["l30"], p["s"])) else 0, row, p))
     fas.sort(key=lambda x: -x[0])
@@ -339,80 +361,21 @@ def main():
             gs[ab["away"]] = row; gs[ab["home"]] = row
     except Exception as e:
         print("estado de partidos fallo", type(e).__name__)
-    # minas de oro: agente libre + a quien soltar, respetando los espacios por posicion
-    mine = next(t for t in teams if t["id"] == ME)
-    today = key(now.date()); nowt = now.strftime("%H:%M")
-    SL = [("PG",), ("SG",), ("SF",), ("PF",), ("C",), ("PG", "SG"), ("SF", "PF"), None, None, None]
-    def game(team, day):
-        for g in sched.get(day, []):
-            m, tm = g.split(); a_, h_ = m.split("@")
-            if team in (a_, h_): return tm
-        return None
-    def slots_for(pos):
-        ps = pos.split("/"); return [i for i, x in enumerate(SL) if x is None or any(q in ps for q in x)]
-    def best_day(R, day):
-        M = 1 << len(SL); dp = [-1.0] * M; dp[0] = 0.0
-        for p in R:
-            if p["slot"] == "IR": continue
-            tm = game(p["t"], day)
-            if tm is None or (day == today and tm <= nowt): continue
-            if p.get("from") and day < p["from"]: continue
-            v = p["e"] * avail(p)
-            if v <= 0: continue
-            nd = dp[:]
-            for m in range(M):
-                if dp[m] < 0: continue
-                for sl in p["sl"]:
-                    if m >> sl & 1: continue
-                    nm = m | (1 << sl); w = dp[m] + v
-                    if w > nd[nm]: nd[nm] = w
-            dp = nd
-        return max(dp)
-    def total(R, days_): return sum(best_day(R, d) for d in days_)
-    def mk(r):
-        p = dict(n=r[0], t=r[1], slot=r[2], inj=r[3], pos=r[4], s=r[5], l7=r[7], l15=r[8], l30=r[9], pr=r[10])
-        p["e"] = exp(p); p["sl"] = slots_for(p["pos"]); return p
-    wk_days = [d for d in sorted(sched) if today <= d <= cur["end"]]
-    nx_days = [d for d in sorted(sched) if nxt["start"] <= d <= nxt["end"]]
-    both = wk_days + nx_days; soon = sorted(sched)[:2]
-    base = [mk(r) for r in mine["r"]]
-    b_wk, b_both = total(base, wk_days), total(base, both)
-    top7 = {p["n"] for p in sorted([p for p in base if p["slot"] != "IR"], key=lambda p: -p["e"])[:7]}
-    drops = sorted([p for p in base if p["slot"] != "IR" and p["n"] not in PROTECTED and p["n"] not in top7], key=lambda p: p["e"] * avail(p))[:6]
-    cand = []
-    for _, row, p in fas:
-        f = dict(p); f["slot"] = "BE"; f["e"] = exp(f); f["sl"] = slots_for(f["pos"])
-        if row[11] == "W": f["from"] = nxt["start"]
-        if avail(f) == 0 or not any(game(f["t"], d) for d in soon) or row[11] == "W": continue
-        cand.append((f["e"] * avail(f), f))
-    cand.sort(key=lambda x: -x[0]); gold = []
-    for _, f in cand[:10]:
-        best = None
-        for dp_ in drops:
-            if f["e"] * avail(f) < dp_["e"] * avail(dp_) + 2: continue
-            R = [x for x in base if x["n"] != dp_["n"]] + [f]
-            gw, gb = total(R, wk_days) - b_wk, total(R, both) - b_both
-            if best is None or gb > best[2]: best = (dp_, gw, gb)
-        if not best: continue
-        dp_, gw, gb = best
-        if gb < 12: continue
-        fe, de = f["e"] * avail(f), dp_["e"] * avail(dp_)
-        largo = fe >= de + 3 and (f["gp"] >= 8)
-        gold.append({"n": f["n"], "t": f["t"], "pos": f["pos"], "inj": f["inj"], "e": round(f["e"], 1),
-            "drop": dp_["n"], "dropE": round(de, 1), "gw": round(gw), "gain": round(gb),
-            "label": "Para mucho tiempo" if largo else "Solo esta semana",
-            "why": f"{round(f['e'],1)} pts fantasy/juego vs {round(de,1)}"})
-    gold.sort(key=lambda x: -x["gain"]); gold = gold[:6]
     out = {"u": now.isoformat(timespec="minutes"), "sp": sp, "mu": mu,
            "muD": f"{sp_date(c0).day}-{sp_date(c1).day} {MESES[sp_date(c1).month - 1]}", "me": ME,
-           "cur": cur, "nxt": nxt, "spd": spd, "teams": teams, "fa": [x[1] for x in fas], "sched": sched, "gold": gold,
+           "cur": cur, "nxt": nxt, "spd": spd, "teams": teams, "fa": [x[1] for x in fas], "sched": sched, "gold": [],
            "gs": gs, "gsd": today_k, "fs": extra, "tm": tm.get("d") or {}, "dbg": dbg}
     try: out.update(league_extra(d, mu))
     except Exception as e: print("league_extra fallo", type(e).__name__)
     try:
         dbg["pt"] = {}; out["pt"] = pending_trades(ck, dbg["pt"])
     except Exception as e: print("pending_trades fallo", type(e).__name__)
-    with open("data.json", "w", encoding="utf-8") as f: json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
+    dbg["ret"] = sum(1 for t in teams for r in t["r"] if r[13]) + sum(1 for x in out["fa"] + extra if x[14])   # cuantas fechas de regreso trae ESPN
+    def guarda():
+        with open("data.json", "w", encoding="utf-8") as f: json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
+    guarda()
+    gold, dbg["motor"] = minas()
+    out["gold"] = gold; guarda()
     # avisos de minas de oro (solo las nuevas)
     seen = state.get("gold", {}); nowts = int(time.time())
     seen = {k: v for k, v in seen.items() if nowts - v < 36 * 3600}
